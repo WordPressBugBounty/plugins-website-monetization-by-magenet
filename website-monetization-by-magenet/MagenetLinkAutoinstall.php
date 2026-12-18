@@ -296,14 +296,11 @@ if (!class_exists('MagenetLinkAutoinstall')) {
                     }
                 }
 
-                if ($mads_block == '' && strpos($content, '</body>')) {
-                    $mads_block = '<div class="mads-block"></div>';
-                    $content = str_replace('</body>', $mads_block . '</body>', $content);
+                if ($mads_block === '' && ($body_end = strripos($content, '</body>')) !== false) {
+                    $content = substr_replace($content, '<div class="mads-block"></div>', $body_end, 0);
                 } else {
                     $content .= $mads_block;
                 }
-
-                $content .= $mads_block;
 
                 if (!$isFooter && $this->isObFinished) {
                     $this->isObFinished = false;
@@ -360,20 +357,11 @@ if (!class_exists('MagenetLinkAutoinstall')) {
                 if ( ! isset( $_POST['_wpnonce'] ) || ! wp_verify_nonce( $_POST['_wpnonce'], 'magenet_update_data' ) ) {
                     wp_die( __( 'Error 2: Page is expired. Reload it and try again.' ), 403 );
                 }
-                $result = $this->sendRequest($this->api_host . $this->api_get, $magenet_key);
-                if ($result) {
-                    $wpdb->query("DELETE FROM {$this->tbl_magenet_links} WHERE 1");
-                    $new_links = json_decode($result, TRUE);
-                    if (count($new_links) > 0) {
-                        foreach ($new_links as $new_link) {
-                            if (isset($new_link['page_url']) && isset($new_link['issue_html'])) {
-                                $wpdb->query($wpdb->prepare("INSERT INTO {$this->tbl_magenet_links}(page_url, link_html) VALUES (%s, %s)", $new_link['page_url'], $new_link['issue_html']));
-                            }
-                        }
-                    }
+                if ($this->updateLinks($magenet_key)) {
+                    $result_update_text = '<span style="color: #009900;">Ads have been updated.</span>';
+                } else {
+                    $result_update_text = '<span style="color: #ca2222;">Ads could not be updated. Please try again later.</span>';
                 }
-                update_option("magenet_links_last_update", time());
-                $result_update_text = '<span style="color: #009900;">Ads have been updated.</span>';
             }
             $link_data = $wpdb->get_results("SELECT * FROM `" . $this->tbl_magenet_links . "`", ARRAY_A);
             // update placement method
@@ -402,14 +390,15 @@ if (!class_exists('MagenetLinkAutoinstall')) {
             $key = $this->getKey();
             if ($key) {
                 $last_update_time = get_option("magenet_links_last_update");
-                if ($last_update_time + $this->cache_time < time()) {
+                if ($last_update_time + $this->cache_time < time() && !get_transient('magenet_links_retry_delay')) {
                     $this->updateLinks($key);
                 }
 
                 $site_url = str_replace("'", "\'", get_option("siteurl"));
                 $page_url = parse_url($site_url . str_replace("'", "\'", $_SERVER["REQUEST_URI"]));
 
-                $url_for_check = $page_url['scheme'] . "://" . (isset($page_url['host']) ? $page_url['host'] : '') . (isset($page_url['path']) ? $page_url['path'] : '') . (isset($page_url['query'])
+                $port = isset($page_url['port']) ? ':' . $page_url['port'] : '';
+                $url_for_check = $page_url['scheme'] . "://" . (isset($page_url['host']) ? $page_url['host'] : '') . $port . (isset($page_url['path']) ? $page_url['path'] : '') . (isset($page_url['query'])
                         ? '?' . $page_url['query'] : '');
 
                 // ? trailing slash
@@ -450,20 +439,56 @@ if (!class_exists('MagenetLinkAutoinstall')) {
         public function updateLinks($key)
         {
             global $wpdb;
+            set_transient('magenet_links_retry_delay', 1, MINUTE_IN_SECONDS);
             $result = $this->sendRequest($this->api_host . $this->api_get, $key);
-            if ($result) {
-                $wpdb->query("DELETE FROM {$this->tbl_magenet_links} WHERE 1");
-                $new_links = json_decode($result, TRUE);
-                if (count($new_links) > 0) {
-                    foreach ($new_links as $new_link) {
-                        if (isset($new_link['page_url']) && isset($new_link['issue_html'])) {
-                            $wpdb->query($wpdb->prepare("INSERT INTO {$this->tbl_magenet_links}(page_url, link_html) VALUES (%s, %s)",
-                                $new_link['page_url'], $new_link['issue_html']));
-                        }
-                    }
+            if (!is_string($result)) {
+                return false;
+            }
+
+            $new_links = json_decode($result, false);
+            if (!is_array($new_links)) {
+                return false;
+            }
+
+            foreach ($new_links as $new_link) {
+                if (!is_object($new_link)
+                    || !isset($new_link->page_url, $new_link->issue_html)
+                    || !is_string($new_link->page_url)
+                    || !is_string($new_link->issue_html)
+                    || $new_link->page_url === ''
+                    || $new_link->issue_html === '') {
+                    return false;
                 }
             }
+
+            if ($wpdb->query('START TRANSACTION') === false) {
+                return false;
+            }
+
+            if ($wpdb->query("DELETE FROM {$this->tbl_magenet_links}") === false) {
+                $wpdb->query('ROLLBACK');
+                return false;
+            }
+
+            foreach ($new_links as $new_link) {
+                $inserted = $wpdb->insert($this->tbl_magenet_links, array(
+                    'page_url' => $new_link->page_url,
+                    'link_html' => $new_link->issue_html,
+                ), array('%s', '%s'));
+                if ($inserted === false) {
+                    $wpdb->query('ROLLBACK');
+                    return false;
+                }
+            }
+
+            if ($wpdb->query('COMMIT') === false) {
+                $wpdb->query('ROLLBACK');
+                return false;
+            }
+
             update_option("magenet_links_last_update", time());
+            delete_transient('magenet_links_retry_delay');
+            return true;
         }
 
         public function sendRequest($url, $key)
@@ -481,33 +506,40 @@ if (!class_exists('MagenetLinkAutoinstall')) {
                 curl_setopt($ch, CURLOPT_RETURNTRANSFER, TRUE);
                 curl_setopt($ch, CURLOPT_SSL_VERIFYHOST, 2);
                 curl_setopt($ch, CURLOPT_SSL_VERIFYPEER, 0);
-                curl_setopt($ch, CURLOPT_CONNECTTIMEOUT, 15);
+                curl_setopt($ch, CURLOPT_TIMEOUT, 10);
                 curl_setopt($ch, CURLOPT_ENCODING, "gzip,deflate");
                 curl_setopt($ch, CURLOPT_POST, TRUE);
                 curl_setopt($ch, CURLOPT_POSTFIELDS, $params);
                 $curl_result = curl_exec($ch);
 
                 $this->lastError = curl_errno($ch);
-                if (!$this->lastError) {
-                    $result = $curl_result;
+                if ($this->lastError) {
+                    return false;
                 }
-                else {
-                    $result = false;
+                $status = curl_getinfo($ch, CURLINFO_HTTP_CODE);
+                $result = $curl_result;
+            } else {
+                $response = wp_remote_get($url . "?" . $params, array('timeout' => 10));
+                if (is_wp_error($response)) {
+                    $this->lastError = -1;
+                    return false;
                 }
-                curl_close($ch);
+                $status = (int) wp_remote_retrieve_response_code($response);
+                $result = wp_remote_retrieve_body($response);
             }
-            else {
-                $url = $url . "?" . $params;
-                $data = file_get_contents($url, false);
-                $result = $data;
+
+            if ($status < 200 || $status >= 300) {
+                $this->lastError = $status ?: -1;
+                return false;
             }
+            $this->lastError = 0;
             return $result;
         }
 
         public function status()
         {
             $result = $this->sendRequest($this->api_host . $this->api_status, $this->getKey());
-            return intval($result);
+            return (int)$result;
         }
 
         public function statusHtml()

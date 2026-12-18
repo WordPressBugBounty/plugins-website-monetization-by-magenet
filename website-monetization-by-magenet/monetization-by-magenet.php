@@ -2,7 +2,7 @@
 /*
   Plugin Name: Website Monetization by MageNet
   Description: Website Monetization by MageNet allows you to sell contextual ads from your pages automatically and receive payments with PayPal. To get started: 1) Click the "Activate" link to the left of this description, 2) <a href="https://www.magenet.com" target="_blank">Sign up for a MageNet Key</a>, and 3) Go to Settings > "Website Monetization by MageNet" configuration page, and save your MageNet Key.
-  Version: 1.0.29.3
+  Version: 1.0.29.4
   Author: MageNet.com
   Author URI: https://www.magenet.com
   Text Domain: website-monetization-by-magenet
